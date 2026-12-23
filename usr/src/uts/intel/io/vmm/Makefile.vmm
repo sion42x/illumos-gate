@@ -68,6 +68,7 @@ VMM_OBJS = \
 	svm.o \
 	svm_msr.o \
 	svm_pmu.o \
+	svm_nested.o \
 	vmcb.o \
 	svm_support.o \
 	vmm_gpt.o \

@@ -133,6 +133,12 @@ has_tsc_freq_ctl(void)
 	return ((svm_feature & CPUID_AMD_EDX_TSC_RATE_MSR) != 0);
 }
 
+uint32_t
+svm_host_features(void)
+{
+	return (svm_feature);
+}
+
 static int
 svm_init(void)
 {
@@ -179,7 +185,7 @@ svm_restore(void)
  * Get the index and bit position for a MSR in permission bitmap.
  * Two bits are used for each MSR: lower bit for read and higher bit for write.
  */
-static int
+int
 svm_msr_index(uint64_t msr, int *index, int *bit)
 {
 	uint32_t base, off;
@@ -456,8 +462,15 @@ svm_vminit(struct vm *vm)
 
 	/*
 	 * Intercept writes to make sure that the EFER_SVM bit is not cleared.
+	 *
+	 * Reads are normally left alone, which shows the guest an EFER_SVM it
+	 * never set.  A guest allowed to use SVM must see the value it wrote:
+	 * a hypervisor which finds the bit already set assumes that SVM is in
+	 * use by someone else and refuses to start.
 	 */
-	svm_msr_rd_ok(svm_sc->msr_bitmap, MSR_EFER);
+	if (svm_nested == 0) {
+		svm_msr_rd_ok(svm_sc->msr_bitmap, MSR_EFER);
+	}
 
 	/* Intercept access to all I/O ports. */
 	memset(svm_sc->iopm_bitmap, 0xFF, SVM_IO_BITMAP_SIZE);
@@ -491,6 +504,7 @@ svm_vcpu_init(void *arg, struct vcpu *vcpu1)
 	    vtophys(svm_sc->msr_bitmap), svm_sc->nptp);
 	svm_msr_guest_init(vcpu);
 	svm_pmu_vcpu_init(vcpu);
+	svm_nested_vcpu_init(vcpu);
 
 	return (vcpu);
 }
@@ -500,8 +514,10 @@ svm_vcpu_cleanup(void *vcpui)
 {
 	struct svm_vcpu *vcpu = vcpui;
 
+	svm_nested_vcpu_cleanup(vcpu);
 	kmem_free(vcpu->apic_page, PAGESIZE);
-	kmem_free(vcpu->vmcb, PAGESIZE);
+	/* vcpu->vmcb may refer to the nested guest's VMCB, freed above */
+	kmem_free(vcpu->nested.sn_vmcb01, PAGESIZE);
 	kmem_free(vcpu, sizeof (*vcpu));
 }
 
@@ -1062,7 +1078,7 @@ svm_clear_nmi_blocking(struct svm_vcpu *vcpu)
 	ctrl->intr_shadow = 1;
 }
 
-static void
+void
 svm_inject_event(struct vmcb_ctrl *ctrl, uint64_t info)
 {
 	ASSERT(VM_INTINFO_PENDING(info));
@@ -1198,6 +1214,7 @@ svm_write_efer(struct svm_vcpu *vcpu, uint64_t newval)
 
 	error = svm_setreg(vcpu, VM_REG_GUEST_EFER, newval);
 	VERIFY0(error);
+	svm_nested_efer_write(vcpu, newval);
 	return (VMR_OK);
 }
 
@@ -1222,6 +1239,8 @@ svm_handle_msr(struct svm_vcpu *vcpu, struct vm_exit *vmexit, bool is_wrmsr)
 			res = svm_write_efer(vcpu, val);
 		} else if (svm_pmu_owned_msr(ecx)) {
 			res = svm_pmu_wrmsr(vcpu, ecx, val);
+		} else if (svm_nested_wrmsr(vcpu, ecx, val)) {
+			res = VMR_OK;
 		} else {
 			res = svm_wrmsr(vcpu, ecx, val);
 		}
@@ -1232,8 +1251,18 @@ svm_handle_msr(struct svm_vcpu *vcpu, struct vm_exit *vmexit, bool is_wrmsr)
 			struct vlapic *vlapic = vm_lapic(vcpu->vcpu);
 
 			res = vlapic_rdmsr(vlapic, ecx, &val);
+		} else if (ecx == MSR_EFER) {
+			/* See svm_vminit() */
+			val = state->efer;
+			if (!svm_nested_active(&vcpu->nested) &&
+			    !vcpu->nested.sn_svme) {
+				val &= ~(uint64_t)EFER_SVM;
+			}
+			res = VMR_OK;
 		} else if (svm_pmu_owned_msr(ecx)) {
 			res = svm_pmu_rdmsr(vcpu, ecx, &val);
+		} else if (svm_nested_rdmsr(vcpu, ecx, &val)) {
+			res = VMR_OK;
 		} else {
 			res = svm_rdmsr(vcpu, ecx, &val);
 		}
@@ -1330,6 +1359,38 @@ svm_vmexit(struct svm_vcpu *vcpu, struct vm_exit *vmexit)
 	vmm_stat_incr(vcpu->vcpu, VMEXIT_COUNT, 1);
 
 	/*
+	 * An exit taken while running a nested guest belongs to L1 if L1 asked
+	 * to intercept it.  Anything else is processed below against the
+	 * nested guest's VMCB, just as it would be for L1.
+	 */
+	const bool nested = svm_nested_active(&vcpu->nested);
+	if (nested) {
+		switch (svm_nested_exit(vcpu, vmexit)) {
+		case SND_HANDLED:
+			/*
+			 * If the nested guest is to be resumed (rather than
+			 * the exit having gone to L1, which is told about
+			 * any interrupted event in its EXITINTINFO), an event
+			 * whose delivery this exit cut short must be injected
+			 * again, or it is lost.  Events raised by an
+			 * instruction are the exception: the guest is still
+			 * at that instruction and will raise them again.
+			 */
+			if (svm_nested_active(&vcpu->nested) &&
+			    !svm_nested_event_restarts(ctrl->exitintinfo)) {
+				svm_save_exitintinfo(vcpu);
+			}
+			DTRACE_PROBE3(vmm__vexit, int, vcpu->vcpuid, uint64_t,
+			    vmexit->rip, uint32_t, code);
+			return (1);
+		case SND_FATAL:
+			return (0);
+		case SND_PASS:
+			break;
+		}
+	}
+
+	/*
 	 * #VMEXIT(INVALID) needs to be handled early because the VMCB is
 	 * in an inconsistent state and can trigger assertions that would
 	 * never happen otherwise.
@@ -1346,7 +1407,10 @@ svm_vmexit(struct svm_vcpu *vcpu, struct vm_exit *vmexit)
 	    ("invalid inst_length %d: code (%lx), info1 (%lx), info2 (%lx)",
 	    vmexit->inst_length, code, info1, info2));
 
-	svm_update_virqinfo(vcpu);
+	/* While a nested guest runs, V_TPR is L1's to virtualize, not ours */
+	if (!nested) {
+		svm_update_virqinfo(vcpu);
+	}
 	svm_save_exitintinfo(vcpu);
 
 	switch (code) {
@@ -1487,17 +1551,44 @@ svm_vmexit(struct svm_vcpu *vcpu, struct vm_exit *vmexit)
 		handled = 1;
 		break;
 	case VMCB_EXIT_INVLPGA:
-		/* privileged invalidation instructions */
-		vm_inject_ud(vcpu->vcpu);
-		handled = 1;
-		break;
 	case VMCB_EXIT_VMRUN:
 	case VMCB_EXIT_VMLOAD:
 	case VMCB_EXIT_VMSAVE:
 	case VMCB_EXIT_STGI:
 	case VMCB_EXIT_CLGI:
+		/*
+		 * The SVM instructions are emulated for L1 if it has enabled
+		 * SVM (and nesting is enabled at all).  A nested guest which
+		 * executes one without L1 intercepting it gets #UD: there is
+		 * no third level.
+		 */
+		handled = 1;
+		if (nested) {
+			vm_inject_ud(vcpu->vcpu);
+			break;
+		}
+		switch (code) {
+		case VMCB_EXIT_INVLPGA:
+			svm_nested_invlpga(vcpu);
+			break;
+		case VMCB_EXIT_VMRUN:
+			svm_nested_vmrun(vcpu);
+			break;
+		case VMCB_EXIT_VMLOAD:
+			svm_nested_vmload(vcpu, false);
+			break;
+		case VMCB_EXIT_VMSAVE:
+			svm_nested_vmload(vcpu, true);
+			break;
+		case VMCB_EXIT_STGI:
+			svm_nested_stgi(vcpu, true);
+			break;
+		case VMCB_EXIT_CLGI:
+			svm_nested_stgi(vcpu, false);
+			break;
+		}
+		break;
 	case VMCB_EXIT_SKINIT:
-		/* privileged vmm instructions */
 		vm_inject_ud(vcpu->vcpu);
 		handled = 1;
 		break;
@@ -1513,7 +1604,10 @@ svm_vmexit(struct svm_vcpu *vcpu, struct vm_exit *vmexit)
 		break;
 	case VMCB_EXIT_CPUID:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_CPUID, 1);
+		const uint32_t leaf = (uint32_t)state->rax;
 		vcpu_emulate_cpuid(vcpu->vcpu, &state->rax,
+		    &ctx->sctx_rbx, &ctx->sctx_rcx, &ctx->sctx_rdx);
+		svm_nested_cpuid(vcpu, leaf, &state->rax,
 		    &ctx->sctx_rbx, &ctx->sctx_rcx, &ctx->sctx_rdx);
 		handled = 1;
 		break;
@@ -1521,6 +1615,19 @@ svm_vmexit(struct svm_vcpu *vcpu, struct vm_exit *vmexit)
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_HLT, 1);
 		vmexit->exitcode = VM_EXITCODE_HLT;
 		vmexit->u.hlt.rflags = state->rflags;
+		if (nested) {
+			/*
+			 * An interrupt for L1 takes a halted L2 out whatever
+			 * L2's own IF is: the IF which masks it is the one L1
+			 * had at VMRUN.  Reporting L2's would leave the vCPU
+			 * halted for good with L2's interrupts disabled.
+			 */
+			if (vcpu->nested.sn_hif) {
+				vmexit->u.hlt.rflags |= PSL_I;
+			} else {
+				vmexit->u.hlt.rflags &= ~(uint64_t)PSL_I;
+			}
+		}
 		break;
 	case VMCB_EXIT_PAUSE:
 		vmexit->exitcode = VM_EXITCODE_PAUSE;
@@ -1624,6 +1731,20 @@ svm_inject_events(struct svm_vcpu *vcpu)
 		ev_state = EIS_EV_INJECTED;
 	}
 
+	/*
+	 * While L1 has its GIF clear, NMIs and interrupts stay pending.  The
+	 * interrupt window is not used to learn when that ends.  Instead the
+	 * STGI which ends it is intercepted, which brings the vCPU back
+	 * through here.
+	 */
+	if (!svm_nested_gif(vcpu)) {
+		if (vm_nmi_pending(vcpu->vcpu) ||
+		    vm_extint_pending(vcpu->vcpu)) {
+			svm_nested_want_stgi(vcpu);
+		}
+		return (ev_state);
+	}
+
 	/* NMI event has priority over interrupts. */
 	if (vm_nmi_pending(vcpu->vcpu) && !svm_nmi_blocked(vcpu)) {
 		if (ev_state == EIS_CAN_INJECT) {
@@ -1706,6 +1827,13 @@ svm_inject_vlapic(struct svm_vcpu *vcpu, struct vlapic *vlapic,
 	if (ev_state != EIS_CAN_INJECT) {
 		return (ev_state);
 	}
+	if (!svm_nested_gif(vcpu)) {
+		/* See svm_inject_events() */
+		if (vlapic_pending_intr(vlapic, &vector)) {
+			svm_nested_want_stgi(vcpu);
+		}
+		return (ev_state);
+	}
 
 	if (!vlapic_pending_intr(vlapic, &vector)) {
 		return (EIS_CAN_INJECT);
@@ -1739,6 +1867,14 @@ svm_inject_recheck(struct svm_vcpu *vcpu, enum event_inject_state ev_state)
 	struct vmcb_ctrl *ctrl;
 
 	ctrl  = svm_get_vmcb_ctrl(vcpu);
+
+	if (!svm_nested_gif(vcpu)) {
+		/* See svm_inject_events() */
+		if ((ev_state & EIS_REQ_EXIT) != 0) {
+			poke_cpu(CPU->cpu_id);
+		}
+		return (false);
+	}
 
 	if (ev_state == EIS_CAN_INJECT) {
 		/*
@@ -1782,19 +1918,38 @@ static void
 check_asid(struct svm_vcpu *vcpu, uint_t thiscpu, uint64_t nptgen)
 {
 	struct vmcb_ctrl *ctrl = svm_get_vmcb_ctrl(vcpu);
-	const boolean_t flush_req = vcpu->flush_req;
+	struct svm_nested *sn = &vcpu->nested;
+	hma_svm_asid_t *asid;
+	boolean_t flush_req;
 	uint8_t flush;
 
-	vcpu->flush_req = B_FALSE;
-	flush = hma_svm_asid_update(&vcpu->hma_asid, has_flush_by_asid(),
-	    vcpu->nptgen != nptgen || flush_req);
+	/*
+	 * A nested guest runs under a host ASID of its own, with its own
+	 * record of pending flushes, so that switching between it and L1
+	 * costs neither of them their TLB contents.
+	 */
+	if (svm_nested_active(sn)) {
+		asid = &sn->sn_hma_asid;
+		flush_req = sn->sn_flush_req || sn->sn_nptgen != nptgen;
+		sn->sn_flush_req = false;
+		sn->sn_nptgen = nptgen;
+	} else {
+		asid = &vcpu->hma_asid;
+		flush_req = vcpu->flush_req || vcpu->nptgen != nptgen;
+		vcpu->flush_req = B_FALSE;
+		vcpu->nptgen = nptgen;
+	}
+	flush = hma_svm_asid_update(asid, has_flush_by_asid(), flush_req);
 
-	if (flush != VMCB_TLB_FLUSH_NOTHING) {
-		ctrl->asid = vcpu->hma_asid.hsa_asid;
+	/*
+	 * The two levels alternate on one svm_vcpu`dirty mask, and the nested
+	 * VMCB is rebuilt on each VMRUN, so always store the ASID.
+	 */
+	if (flush != VMCB_TLB_FLUSH_NOTHING || ctrl->asid != asid->hsa_asid) {
+		ctrl->asid = asid->hsa_asid;
 		svm_set_dirty(vcpu, VMCB_CACHE_ASID);
 	}
 	ctrl->tlb_ctrl = flush;
-	vcpu->nptgen = nptgen;
 }
 
 /*
@@ -1865,10 +2020,15 @@ svm_dr_leave_guest(struct svm_regctx *gctx)
 /*
  * Apply the TSC offset for a vCPU, including physical CPU and per-vCPU offsets.
  */
-static void
+void
 svm_apply_tsc_adjust(struct svm_vcpu *vcpu)
 {
-	const uint64_t offset = vcpu_tsc_offset(vcpu->vcpu, true);
+	uint64_t offset = vcpu_tsc_offset(vcpu->vcpu, true);
+
+	/* A nested guest's TSC is offset from L1's by what L1 asked for */
+	if (svm_nested_active(&vcpu->nested)) {
+		offset += vcpu->nested.sn_tsc_offset;
+	}
 	struct vmcb_ctrl *ctrl = svm_get_vmcb_ctrl(vcpu);
 
 	if (ctrl->tsc_offset != offset) {
@@ -1907,6 +2067,7 @@ svm_vmrun(void *vcpui, uint64_t rip)
 		 * Force new ASID allocation by invalidating the generation.
 		 */
 		vcpu->hma_asid.hsa_gen = 0;
+		vcpu->nested.sn_hma_asid.hsa_gen = 0;
 
 		/*
 		 * Invalidate the VMCB state cache by marking all fields dirty.
@@ -1942,11 +2103,29 @@ svm_vmrun(void *vcpui, uint64_t rip)
 		uint64_t nptgen;
 
 		/*
+		 * The VMCB to run changes when the guest enters or leaves a
+		 * nested guest, which happens while handling an exit below
+		 * and in svm_nested_entry().
+		 */
+		const bool nested = svm_nested_active(&vcpu->nested);
+		if (nested && svm_nested_entry(vcpu)) {
+			handled = 1;
+			continue;
+		}
+		state = svm_get_vmcb_state(vcpu);
+		vmcb_pa = vcpu->vmcb_pa;
+
+		/*
 		 * Initial event injection is complex and may involve mutex
 		 * contention, so it must be performed with global interrupts
 		 * still enabled.
+		 *
+		 * Events for L1 are not injected into a nested guest:
+		 * svm_nested_entry() has already established that none are
+		 * pending.
 		 */
-		inject_state = svm_inject_events(vcpu);
+		inject_state = nested ? EIS_CAN_INJECT :
+		    svm_inject_events(vcpu);
 		handled = 0;
 
 		/*
@@ -1959,7 +2138,10 @@ svm_vmrun(void *vcpui, uint64_t rip)
 		 * Synchronizing and injecting vlapic state is lock-free and is
 		 * safe (and prudent) to perform with interrupts disabled.
 		 */
-		inject_state = svm_inject_vlapic(vcpu, vlapic, inject_state);
+		if (!nested) {
+			inject_state = svm_inject_vlapic(vcpu, vlapic,
+			    inject_state);
+		}
 
 		/*
 		 * Check for vCPU bail-out conditions.  This must be done after
@@ -1968,6 +2150,16 @@ svm_vmrun(void *vcpui, uint64_t rip)
 		if (vcpu_entry_bailout_checks(vcpu->vcpu, state->rip)) {
 			intr_restore(iflag);
 			break;
+		}
+
+		/*
+		 * Anything newly pending for L1 takes the vCPU out of its
+		 * nested guest, which svm_nested_entry() does on the next lap.
+		 */
+		if (nested && svm_nested_entry_recheck(vcpu)) {
+			intr_restore(iflag);
+			handled = 1;
+			continue;
 		}
 
 		if (vcpu_run_state_pending(vcpu->vcpu)) {
@@ -1980,7 +2172,7 @@ svm_vmrun(void *vcpui, uint64_t rip)
 		 * If subsequent activity queued events which require injection
 		 * handling, take another lap to handle them.
 		 */
-		if (svm_inject_recheck(vcpu, inject_state)) {
+		if (!nested && svm_inject_recheck(vcpu, inject_state)) {
 			intr_restore(iflag);
 			handled = 1;
 			continue;
@@ -2000,6 +2192,17 @@ svm_vmrun(void *vcpui, uint64_t rip)
 		 * vcpu does not use stale TLB mappings.
 		 */
 		nptgen = vmc_table_enter(vmc);
+		if (svm_nested_table_stale(vcpu, nptgen)) {
+			/*
+			 * The nested guest's shadow page table was built
+			 * against an older generation of ours and cannot be
+			 * emptied with interrupts disabled.
+			 */
+			intr_restore(iflag);
+			vmc_table_exit(vmc);
+			handled = 1;
+			continue;
+		}
 		check_asid(vcpu, curcpu, nptgen);
 
 		svm_pmu_enter(vcpu);
@@ -2037,6 +2240,9 @@ svm_vmrun(void *vcpui, uint64_t rip)
 
 		/* Handle #VMEXIT and if required return to user space. */
 		handled = svm_vmexit(vcpu, vmexit);
+
+		/* The exit may have switched VMCBs: see the top of the loop */
+		state = svm_get_vmcb_state(vcpu);
 	} while (handled);
 
 	svm_msr_guest_exit(vcpu);
@@ -2212,6 +2418,14 @@ svm_setreg(void *vcpui, int ident, uint64_t val)
 		/* EFER_SVM must always be set when the guest is executing */
 		*fieldp = val | EFER_SVM;
 		dirty |= VMCB_CACHE_CR;
+		/*
+		 * This is how a vCPU reset reaches us.  A processor comes out
+		 * of reset with SVM disabled and its GIF set; leaving a stale
+		 * clear GIF behind would hold off interrupts forever.
+		 */
+		if ((val & EFER_SVM) == 0) {
+			svm_nested_reset(vcpu);
+		}
 		break;
 
 	case VM_REG_GUEST_CR0:
@@ -2543,6 +2757,14 @@ svm_pause(void *vcpui)
 	if ((intinfo & VMCB_EVENTINJ_VALID) != 0) {
 		svm_stash_intinfo(vcpu, intinfo);
 		ctrl->eventinj = 0;
+	}
+
+	/*
+	 * In a nested guest's VMCB, V_IRQ and the VINTR and IRET intercepts
+	 * are L1's, and are not used for our own bookkeeping.
+	 */
+	if (svm_nested_active(&vcpu->nested)) {
+		return;
 	}
 
 	/*

@@ -40,6 +40,7 @@
 
 #include "vmcb.h"
 #include "svm_pmu.h"
+#include "svm_nested.h"
 
 /* This must match HOST_MSR_NUM in svm_msr.c (where it is CTASSERTed) */
 #define	SVM_HOST_MSR_NUM	4
@@ -48,7 +49,12 @@ struct svm_vcpu {
 	struct svm_softc *sc;	 /* owning softc */
 	struct vcpu	*vcpu;	 /* generic vcpu state */
 	int		vcpuid;	 /* id within the vm */
-	struct vmcb	*vmcb;	 /* hardware saved vcpu context */
+	/*
+	 * Hardware saved vcpu context.  With nested virtualization this is
+	 * the VMCB of whichever guest level the vcpu will run next: see
+	 * svm_nested.c.
+	 */
+	struct vmcb	*vmcb;
 	void		*apic_page;
 	struct svm_regctx swctx; /* software saved vcpu context */
 	uint64_t	vmcb_pa; /* VMCB physical address */
@@ -61,6 +67,7 @@ struct svm_vcpu {
 	boolean_t	loaded;
 	uint64_t	host_msrs[SVM_HOST_MSR_NUM];
 	struct svm_pmu_vcpu pmu;
+	struct svm_nested nested;
 };
 
 /*
@@ -120,6 +127,10 @@ svm_apply_dirty(struct svm_vcpu *vcpu)
 }
 
 int svm_get_intercept(struct svm_vcpu *, int, uint32_t);
+uint32_t svm_host_features(void);
+int svm_msr_index(uint64_t, int *, int *);
+void svm_inject_event(struct vmcb_ctrl *, uint64_t);
+void svm_apply_tsc_adjust(struct svm_vcpu *);
 void svm_set_intercept(struct svm_vcpu *, int, uint32_t, int);
 
 static __inline void
