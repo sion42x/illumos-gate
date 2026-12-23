@@ -37,7 +37,9 @@
  *
  * Entering L2: VMRUN is intercepted in vmcb01.  svm_nested_vmrun() checks the
  * instruction's preconditions, copies the L2 state and controls out of vmcb12
- * into vmcb02, merges intercepts, and switches svm_vcpu`vmcb.  State which
+ * into vmcb02, merges intercepts, and switches svm_vcpu`vmcb.  The segment
+ * and descriptor table bases are sign-extended on the way, as the processor
+ * would have done.  State which
  * VMRUN does not switch (the general purpose registers other than %rax, the
  * FPU, %dr0-3, and everything VMLOAD/VMSAVE cover) is simply left alone or,
  * for the VMLOAD set, copied between vmcb01 and vmcb02, since svm_launch()
@@ -47,14 +49,19 @@
  * asked to intercept it, nsvm_vmexit() writes the L2 state and exit
  * information into vmcb12 and switches back to vmcb01.  Otherwise the exit is
  * processed by svm_vmexit() as if L1 had taken it, which is what hardware
- * would have done with an event L1 chose not to intercept.
+ * would have done with an event L1 chose not to intercept.  HLT is the one
+ * exit for which that is not enough: what wakes a halted L2 is an interrupt
+ * for L1, which is masked by the IF L1 had at VMRUN (sn_hif), not by L2's.
  *
  * Interrupts: bhyve injects L1's interrupts itself, so "a physical interrupt
  * arrived while L2 was running" has to be synthesized.  Before each entry to
  * L2, svm_nested_entry() checks for an NMI or interrupt pending for L1 and,
  * if there is one, performs a #VMEXIT(NMI) or #VMEXIT(INTR) to L1 without
  * consuming it.  L1 then takes it through the ordinary injection path once it
- * sets GIF.  To keep that tractable, vmcb12 must intercept INTR and NMI and
+ * sets GIF.  The exception is a VMRUN which asks for an event to be injected:
+ * L2 is entered first, and made to leave again once the event is delivered,
+ * because that is the order the processor uses and hypervisors rely on it.
+ * To keep all of this tractable, vmcb12 must intercept INTR and NMI and
  * must set V_INTR_MASKING; VMRUN fails with VMEXIT_INVALID otherwise.  Every
  * hypervisor we care about does so.
  *
@@ -90,9 +97,24 @@
  * long as a real TLB could, so it is discarded whenever L1 does anything
  * which would flush the real one (TLB_CONTROL set in vmcb12, a different
  * ASID, a different nCR3) and whenever bhyve's own table changes generation.
- * This is correct for any L1, and expensive when L1 flushes often.  Sharing
- * a shadow between vCPUs and validating it instead of discarding it is the
- * obvious next step, and is deliberately not attempted here.
+ * This is expensive when L1 flushes often.  Sharing a shadow between vCPUs
+ * and validating it instead of discarding it is the obvious next step, and is
+ * deliberately not attempted here.
+ *
+ * INVLPGA flushes the host ASID which L2 runs under and leaves the shadow
+ * alone.  That is right only if the processor, too, may keep a guest-physical
+ * translation across INVLPGA, which has not been established.
+ *
+ * An exit to fill the shadow can interrupt the delivery of an event.  The
+ * processor reports the event in EXITINTINFO, and it is injected again; for
+ * a software interrupt which L1 injected, with the next %rip L1 supplied
+ * (nsvm_replay_soft_event()).
+ *
+ * A page is mapped writable in the shadow through a write hold on L1's
+ * memory, which marks it dirty in bhyve's table when dirty tracking is on,
+ * and every operation on bhyve's dirty bits advances the table generation.
+ * Writes by L2 should therefore be tracked, with reads of pages L1 already
+ * considers dirty counted as writes.  This has not been tested.
  *
  * When vmcb12 does not enable nested paging, L1 is shadowing L2's page tables
  * itself, and L2 runs directly on bhyve's table for L1.
@@ -106,8 +128,11 @@
  * Invariants
  *
  * - vmcb02 always intercepts everything vmcb01 does, less the intercepts
- *   bhyve uses only to manage L1's own interrupt and %cr0 state.  L1 can add
- *   intercepts but never remove one.
+ *   bhyve uses to manage L1's own interrupt and %cr0 state.  L1 can add
+ *   intercepts but never remove one.  Dropping the %cr0 write intercept has
+ *   a cost: bhyve also uses it to keep CD and NW off the processor, and they
+ *   are only cleared from what vmcb12 holds at VMRUN.  If L1 does not
+ *   intercept %cr0 writes, L2 can set them and run with caching disabled.
  * - L1 never chooses the ASID, nCR3, I/O map or MSR map the processor uses.
  * - The shadow table only holds frames which bhyve's table mapped for L1 at
  *   generation sn_shadow_l0gen.  Guest memory is not freed without advancing
@@ -116,8 +141,8 @@
  * Not Supported
  *
  * - Saving, restoring or migrating a VM whose vCPUs are running L2: the
- *   nested state is not part of the exported device state.
- * - Dirty page tracking of writes L2 makes through the shadow table.
+ *   nested state is not part of the exported device state.  Nothing refuses
+ *   the attempt, which would export L2's registers as the vCPU's.
  * - AVIC, vGIF, virtual VMLOAD/VMSAVE, LBR virtualization and TSC ratio
  *   control for L2 (as opposed to for L1, above).  None are advertised to L1.
  * - Cache-type attributes on memory mapped through the shadow table.
